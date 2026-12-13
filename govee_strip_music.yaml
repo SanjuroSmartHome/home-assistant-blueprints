@@ -1,0 +1,278 @@
+blueprint:
+  name: "Govee LED strip + music: album color or rhythm"
+  description: >-
+    Album cover color, rhythm or off for your Govee LED strip. One helper
+    switches between them. Setup steps are in the README.
+  domain: automation
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    media_player:
+      name: Speaker
+      description: Select the speaker that plays your music.
+      selector:
+        entity:
+          filter:
+            - domain: media_player
+    strip:
+      name: LED strip
+      description: Select your Govee strip.
+      selector:
+        entity:
+          filter:
+            - domain: light
+    music_select:
+      name: Music entity
+      description: Select the Music entity of the strip. Leave empty if your strip has none.
+      default: []
+      selector:
+        entity:
+          filter:
+            - domain: select
+    mode_helper:
+      name: Mode helper
+      description: "Select the helper with three options in this order: album color, rhythm, off."
+      selector:
+        entity:
+          filter:
+            - domain: input_select
+    advanced:
+      name: Advanced options
+      icon: mdi:cog
+      collapsed: true
+      input:
+        music_mode:
+          name: Music mode
+          description: Select the music mode. Empty = Rhythm.
+          default: "Rhythm"
+          selector:
+            select:
+              mode: dropdown
+              custom_value: true
+              options:
+                - Rhythm
+                - Energic
+                - Spectrum
+                - Rolling
+                - Separation
+                - Hopping
+                - PianoKeys
+                - Fountain
+                - DayAndNight
+                - Sprouting
+        transition:
+          name: Color fade time
+          description: Fade to a new album color.
+          default: 1
+          selector:
+            number:
+              min: 0
+              max: 5
+              step: 0.5
+              unit_of_measurement: s
+              mode: slider
+        silence:
+          name: Silence time
+          description: Time without music before rhythm stops.
+          default: 5
+          selector:
+            number:
+              min: 3
+              max: 120
+              step: 1
+              unit_of_measurement: s
+              mode: slider
+
+mode: restart
+
+# mode_index: 0 = album color, 1 = rhythm, 2 = off (position in the helper)
+variables:
+  player: !input media_player
+  strip: !input strip
+  helper: !input mode_helper
+  music_entity: !input music_select
+  music_mode_name: !input music_mode
+  mode_options: "{{ state_attr(helper, 'options') or [] }}"
+  mode_index: "{{ mode_options.index(states(helper)) if states(helper) in mode_options else -1 }}"
+
+triggers:
+  - trigger: state
+    entity_id: !input media_player
+    attribute: entity_picture
+    id: cover
+  - trigger: state
+    entity_id: !input media_player
+    to: playing
+    id: play
+  - trigger: state
+    entity_id: !input mode_helper
+    id: mode
+
+# While rhythm is running, a new song must not restart it.
+conditions:
+  - condition: template
+    value_template: >-
+      {{ not (trigger.id in ['cover', 'play']
+              and mode_index == 1
+              and (this.attributes.current | default(0) | int) > 0) }}
+
+actions:
+  - variables:
+      is_playing: "{{ is_state(player, 'playing') }}"
+  - choose:
+      # ---------- OFF ----------
+      - conditions:
+          - condition: template
+            value_template: "{{ mode_index == 2 and trigger.id == 'mode' }}"
+        sequence:
+          - action: light.turn_off
+            target:
+              entity_id: !input strip
+
+      # ---------- ALBUM COLOR ----------
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ mode_index == 0 and is_playing
+                 and state_attr(player, 'entity_picture') is string }}
+        sequence:
+          - action: color_extractor.get_color
+            data:
+              color_extract_url: "{{ state_attr(player, 'entity_picture') }}"
+            response_variable: cover
+          - variables:
+              c: "{{ cover.color }}"
+              hi: "{{ cover.color | max }}"
+              lo: "{{ cover.color | min }}"
+          - if:
+              - condition: template
+                value_template: "{{ hi > 0 and (hi - lo) / hi > 0.15 }}"
+            then:
+              - action: light.turn_on
+                target:
+                  entity_id: !input strip
+                data:
+                  rgb_color: >-
+                    {{ [ ((c[0] - lo) / (hi - lo) * 255) | round | int,
+                         ((c[1] - lo) / (hi - lo) * 255) | round | int,
+                         ((c[2] - lo) / (hi - lo) * 255) | round | int ] }}
+                  brightness_pct: 100
+                  transition: !input transition
+            else:
+              - action: light.turn_on
+                target:
+                  entity_id: !input strip
+                data:
+                  rgb_color: [255, 255, 255]
+                  brightness_pct: 100
+                  transition: !input transition
+
+      # Album color chosen while nothing plays: send the known color again,
+      # which ends music mode if the strip is still in it.
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ mode_index == 0 and trigger.id == 'mode'
+                 and is_state(strip, 'on')
+                 and state_attr(strip, 'rgb_color') is not none }}
+        sequence:
+          - action: light.turn_on
+            target:
+              entity_id: !input strip
+            data:
+              rgb_color: "{{ state_attr(strip, 'rgb_color') }}"
+
+      # ---------- RHYTHM ----------
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ mode_index == 1 and is_playing
+                 and trigger.id in ['play', 'mode']
+                 and music_entity | length > 0 }}
+        sequence:
+          - variables:
+              was_on: "{{ is_state(strip, 'on') }}"
+              old_color: "{{ state_attr(strip, 'rgb_color') }}"
+              old_brightness: "{{ state_attr(strip, 'brightness') }}"
+              # The strip ignores a mode that is already selected, so another
+              # mode is picked for a second first.
+              wake_mode: >-
+                {{ (state_attr(music_entity, 'options') or [])
+                   | reject('eq', music_mode_name) | list | first | default('') }}
+          - action: light.turn_on
+            target:
+              entity_id: !input strip
+          - if:
+              - condition: template
+                value_template: "{{ wake_mode != '' }}"
+            then:
+              - action: select.select_option
+                target:
+                  entity_id: !input music_select
+                data:
+                  option: "{{ wake_mode }}"
+              - delay:
+                  seconds: 1
+          - action: select.select_option
+            target:
+              entity_id: !input music_select
+            data:
+              option: !input music_mode
+          - if:
+              - condition: template
+                value_template: "{{ is_state(player, 'playing') }}"
+            then:
+              - wait_for_trigger:
+                  - trigger: template
+                    value_template: "{{ not is_state(player, 'playing') }}"
+                    for:
+                      seconds: !input silence
+          # Music stopped: show the color of the current album cover.
+          # No cover available: go back to the color from before rhythm.
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: "{{ state_attr(player, 'entity_picture') is string }}"
+                sequence:
+                  - action: color_extractor.get_color
+                    data:
+                      color_extract_url: "{{ state_attr(player, 'entity_picture') }}"
+                    response_variable: cover
+                  - variables:
+                      c: "{{ cover.color }}"
+                      hi: "{{ cover.color | max }}"
+                      lo: "{{ cover.color | min }}"
+                  - if:
+                      - condition: template
+                        value_template: "{{ hi > 0 and (hi - lo) / hi > 0.15 }}"
+                    then:
+                      - action: light.turn_on
+                        target:
+                          entity_id: !input strip
+                        data:
+                          rgb_color: >-
+                            {{ [ ((c[0] - lo) / (hi - lo) * 255) | round | int,
+                                 ((c[1] - lo) / (hi - lo) * 255) | round | int,
+                                 ((c[2] - lo) / (hi - lo) * 255) | round | int ] }}
+                          brightness_pct: 100
+                    else:
+                      - action: light.turn_on
+                        target:
+                          entity_id: !input strip
+                        data:
+                          rgb_color: [255, 255, 255]
+                          brightness_pct: 100
+              - conditions:
+                  - condition: template
+                    value_template: "{{ was_on and old_color is not none }}"
+                sequence:
+                  - action: light.turn_on
+                    target:
+                      entity_id: !input strip
+                    data:
+                      rgb_color: "{{ old_color }}"
+                      brightness: "{{ old_brightness or 255 }}"
+            default:
+              - action: light.turn_off
+                target:
+                  entity_id: !input strip
