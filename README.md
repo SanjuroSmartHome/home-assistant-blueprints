@@ -1,5 +1,7 @@
 # Home Assistant blueprints
 
+Video tutorial: https://youtu.be/GUnilxo4Lug
+
 Blueprints from the [Sanjuro Smart Home](https://www.youtube.com/@SanjuroSmartHome) YouTube channel.
 
 ## Govee LED strip + music
